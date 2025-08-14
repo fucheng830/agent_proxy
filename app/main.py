@@ -12,8 +12,11 @@ from fastapi.responses import JSONResponse
 from loguru import logger
 
 from .core.config import settings
+from .core.database import init_database, close_database
 from .services.proxy_service import proxy_service
+from .services.agent_proxy_service import agent_proxy_service
 from .api.proxy import router as proxy_router
+from .api.agent_config import router as agent_config_router
 
 
 # 确保日志目录存在
@@ -36,17 +39,103 @@ async def lifespan(app: FastAPI):
     logger.info("🚀 启动Universal HTTP Proxy Service")
     logger.info(f"📋 环境: {settings.LOG_LEVEL}")
     logger.info(f"🔗 监听地址: {settings.HOST}:{settings.PORT}")
+    logger.info(f"🗄️ 数据库: {settings.DATABASE_URL}")
     
     try:
+        # 初始化数据库
+        logger.info("🔧 初始化数据库...")
+        await init_database()
+        logger.info("✅ 数据库初始化完成")
+        
         # 初始化代理服务
         logger.info("🔧 初始化代理服务...")
         await proxy_service.initialize()
         logger.info("✅ 代理服务初始化完成")
         
+        # 初始化Agent代理服务
+        logger.info("🔧 初始化Agent代理服务...")
+        await agent_proxy_service.start()
+        logger.info("✅ Agent代理服务初始化完成")
+        
+        # 迁移传统配置到数据库
+        await _migrate_legacy_configs()
+        
         logger.info("🎯 应用启动完成，服务就绪")
         
         # 让出控制权，应用开始运行
         yield
+        
+    finally:
+        # 关闭时执行
+        logger.info("🛑 开始关闭服务...")
+        
+        try:
+            # 关闭Agent代理服务
+            await agent_proxy_service.close()
+            logger.info("✅ Agent代理服务已关闭")
+            
+            # 关闭代理服务
+            await proxy_service.cleanup()
+            logger.info("✅ 代理服务已关闭")
+            
+            # 关闭数据库连接
+            await close_database()
+            logger.info("✅ 数据库连接已关闭")
+            
+        except Exception as e:
+            logger.error(f"❌ 关闭服务时出错: {e}")
+        
+        logger.info("🎯 服务关闭完成")
+
+
+async def _migrate_legacy_configs():
+    """迁移传统配置到数据库"""
+    try:
+        if not settings.LEGACY_AGENT_CONFIGS:
+            logger.info("📋 没有传统配置需要迁移")
+            return
+            
+        from .core.database import get_db
+        from .services.agent_repository import AgentConfigRepository
+        from .models.proxy import ProxyConfigCreate
+        
+        migrated_count = 0
+        
+        async for db in get_db():
+            repo = AgentConfigRepository(db)
+            
+            for agent_id, config_data in settings.LEGACY_AGENT_CONFIGS.items():
+                # 检查是否已存在
+                existing = await repo.get_by_agent_id(agent_id)
+                if existing:
+                    logger.info(f"📋 Agent配置已存在，跳过迁移: {agent_id}")
+                    continue
+                
+                # 创建新配置
+                new_config = ProxyConfigCreate(
+                    agent_id=agent_id,
+                    name=f"Legacy Agent {agent_id[:8]}",
+                    description=f"Migrated from legacy configuration",
+                    api_key=config_data["api_key"],
+                    base_url=config_data["base_url"]
+                )
+                
+                await repo.create(new_config, "system_migration")
+                migrated_count += 1
+                logger.info(f"📋 已迁移Agent配置: {agent_id}")
+            
+            break
+        
+        if migrated_count > 0:
+            logger.info(f"✅ 传统配置迁移完成，共迁移 {migrated_count} 个配置")
+        else:
+            logger.info("📋 没有需要迁移的配置")
+            
+    except Exception as e:
+        logger.error(f"❌ 传统配置迁移失败: {e}")
+
+
+# 创建FastAPI应用实例
         
     except Exception as e:
         logger.error(f"❌ 启动失败: {str(e)}")
@@ -71,6 +160,8 @@ app = FastAPI(
     
     ## 特性
     
+    * **PostgreSQL存储** - 持久化的Agent配置管理
+    * **Agent API支持** - 专门的Agent工作流API代理
     * **多种负载均衡算法** - 轮询、加权轮询、最少连接、随机选择
     * **健康检查机制** - 自动监测后端服务状态
     * **智能缓存系统** - 可配置的请求缓存机制
@@ -81,11 +172,11 @@ app = FastAPI(
     
     ## 快速开始
     
-    1. 创建代理配置
-    2. 发送请求到代理端点
+    1. 创建Agent配置
+    2. 发送请求到Agent API端点
     3. 查看统计信息和监控数据
     """,
-    version="1.0.0",
+    version="2.0.0",
     lifespan=lifespan,
     docs_url="/docs",
     redoc_url="/redoc"
@@ -103,7 +194,8 @@ app.add_middleware(
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 # 注册路由
-app.include_router(proxy_router, prefix="/api")
+app.include_router(agent_config_router, prefix="/api")  # Agent配置管理API
+app.include_router(proxy_router, prefix="/api")         # 通用代理API和Agent转发
 
 # 健康检查端点
 @app.get("/health")

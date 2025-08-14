@@ -14,6 +14,7 @@ from ..models.proxy import (
     ProxyTargetResponse, TargetStatus
 )
 from ..services.proxy_service import proxy_service
+from ..services.agent_proxy_service import agent_proxy_service
 
 router = APIRouter(tags=["Universal Proxy"])
 
@@ -343,23 +344,17 @@ async def forward_agent_workflow_delete(
 async def _forward_agent_workflow_internal(
     agent_id: str,
     request: Request,
-    service
+    service=None  # 保持兼容性，但不使用旧服务
 ):
     """
     内部函数：转发Agent工作流请求
     
     将 /{agent_id}/v1/workflows/run 转发到配置的目标服务器
-    自动添加认证头和处理路径转换
+    使用PostgreSQL数据库中的配置信息
     """
     try:
         logger.info(f"🎯 Agent路由被调用: agent_id={agent_id}, path={request.url.path}")
-        from ..core.config import settings
         
-        # 获取或创建agent配置
-        config_name = f"agent_{agent_id}"
-        config = await service.get_config(config_name)
-        if not config:
-            raise HTTPException(status_code=404, detail=f"Agent config '{config_name}' not found")
         # 获取请求信息
         method = request.method
         headers = dict(request.headers)
@@ -370,32 +365,12 @@ async def _forward_agent_workflow_internal(
         if method in ["POST", "PUT", "PATCH"]:
             body = await request.body()
         
-        # 移除不需要转发的头部（不区分大小写）
-        headers_to_remove = ["host", "content-length", "transfer-encoding", "content-encoding", "connection"]
-        for header_name in list(headers.keys()):
-            if header_name.lower() in headers_to_remove:
-                headers.pop(header_name, None)
-        
-        # 添加认证头 - 从配置中获取API key
-        if config.api_key:
-            headers["Authorization"] = f"Bearer {config.api_key}"
-        else:
-            # 回退：从环境变量或设置中获取API key
-            agent_config = settings.AGENT_CONFIGS.get(agent_id)
-            if agent_config:
-                api_key = agent_config["api_key"]
-            else:
-                api_key = os.getenv(f"AGENT_{agent_id.upper().replace('-', '_')}_API_KEY")
-            
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-        
         # 转换路径 - 从 /{agent_id}/v1/workflows/run 到 /v1/workflows/run
         target_path = "/v1/workflows/run"
         
-        # 转发请求
-        response = await service.forward_request(
-            config_name=config_name,
+        # 使用新的Agent代理服务转发请求
+        response = await agent_proxy_service.forward_agent_request(
+            agent_id=agent_id,
             method=method,
             path=target_path,
             headers=headers,
@@ -405,19 +380,17 @@ async def _forward_agent_workflow_internal(
         
         logger.info(f"Agent工作流请求转发成功: {agent_id} -> {target_path} (状态码: {response.status_code})")
         
-        # 处理响应头 - 与通用路由保持一致（不区分大小写）
+        # 处理响应头
         response_headers = response.headers.copy()
-        # 移除可能导致问题的响应头
-        headers_to_remove = ["content-encoding", "transfer-encoding", "content-length", "connection"]
-        for header_name in list(response_headers.keys()):
-            if header_name.lower() in headers_to_remove:
-                response_headers.pop(header_name, None)
         
         # 添加缓存标识
         if response.from_cache:
             response_headers["X-Cache"] = "HIT"
         else:
             response_headers["X-Cache"] = "MISS"
+        
+        # 添加Agent标识
+        response_headers["X-Agent-ID"] = agent_id
         
         return Response(
             content=response.content,
